@@ -163,6 +163,14 @@ class KodiMonitor(xbmc.Monitor):
             if db_item:
                 plex_id = db_item['plex_id']
                 plex_type = db_item['plex_type']
+                
+        # Fallback: Extract Plex ID directly from plugin path for Up Next compatibility
+        if not plex_id and path:
+            try:
+                plex_id = int(utils.REGEX_PLEX_ID.findall(path)[0])
+            except (IndexError, TypeError):
+                pass
+                
         return plex_id, plex_type
 
     @staticmethod
@@ -312,6 +320,15 @@ class KodiMonitor(xbmc.Monitor):
                 LOG.info('Could not initialize the Plex playlist')
                 return
             item.file = path
+            
+            # Hydrate missing metadata using the initialized Plex item properties
+            if not plex_type:
+                plex_type = item.plex_type
+            if not kodi_id:
+                kodi_id = item.kodi_id
+            if not kodi_type:
+                kodi_type = item.kodi_type
+
             # Set the Plex container key (e.g. using the Plex playqueue)
             container_key = None
             if info['playlistid'] != -1:
