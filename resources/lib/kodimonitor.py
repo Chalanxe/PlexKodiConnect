@@ -164,13 +164,23 @@ class KodiMonitor(xbmc.Monitor):
                 plex_id = db_item['plex_id']
                 plex_type = db_item['plex_type']
                 
-        # Fallback: Extract Plex ID directly from plugin path for Up Next compatibility
+        # Fallback: Extract Plex ID directly from plugin path. Needed e.g. for
+        # Up Next-triggered playback, where Kodi calls Player.Open directly on
+        # our plugin:// path (containing "...plex_id=XXXX...") without going
+        # through the normal PKC playqueue/Kodi library lookup above. Without
+        # this, plex_id stays None and PlayBackStart aborts the playback
+        # report entirely, which is why the resulting session was never shown
+        # on the PMS side.
         if not plex_id and path:
             try:
                 plex_id = int(utils.REGEX_PLEX_ID.findall(path)[0])
-            except (IndexError, TypeError):
+            except (IndexError, TypeError, ValueError):
                 pass
-                
+            else:
+                LOG.debug('Recovered plex_id %s from path %s (likely Up '
+                          'Next or other plugin-initiated playback)',
+                          plex_id, path)
+
         return plex_id, plex_type
 
     @staticmethod
@@ -473,6 +483,34 @@ def _record_playstate(status, ended):
                               totaltime,
                               playcount,
                               last_played)
+
+    # --- UP NEXT FIX FOR COLD-START PLUGIN PATHS ---
+    # Kodi stays silent for plugin:// paths when they end, skipping _videolibrary_onupdate.
+    # Manually pass final watch and intermediate progress metrics directly to PMS.
+    if status.get('file', '').startswith('plugin://'):
+        if playcount > 0:
+            LOG.debug('Plugin path ended: manually scrobbling watched status to PMS')
+            PF.scrobble(db_item['plex_id'], 'watched')
+        elif not status.get('external_player') and time < v.IGNORE_SECONDS_AT_START:
+            LOG.debug('Plugin path reset: manually scrobbling unwatched status to PMS')
+            PF.scrobble(db_item['plex_id'], 'unwatched')
+        else:
+            LOG.debug('Plugin path partial: manually sending resume progress to PMS')
+            try:
+                # The Plex progress API expects HTTP PUT with time parameters in milliseconds
+                DU().downloadUrl(
+                    '{server}/:/progress',
+                    parameters={
+                        'key': db_item['plex_id'],
+                        'identifier': 'com.plexapp.plugins.library',
+                        'time': int(time * 1000),
+                        'state': 'stopped'
+                    }
+                )
+            except Exception as e:
+                LOG.error('Failed to send partial watch status to PMS: %s', e)
+    # -----------------------------------------------
+
     if reload_skin:
         xbmc.executebuiltin('ReloadSkin()')
     else:
