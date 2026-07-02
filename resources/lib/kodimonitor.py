@@ -163,6 +163,16 @@ class KodiMonitor(xbmc.Monitor):
             if db_item:
                 plex_id = db_item['plex_id']
                 plex_type = db_item['plex_type']
+
+        if not plex_id and path:
+            try:
+                plex_id = int(utils.REGEX_PLEX_ID.findall(path)[0])
+            except (IndexError, TypeError, ValueError):
+                pass
+            else:
+                LOG.debug('Recovered plex_id %s from path %s (likely Up '
+                          'Next or other plugin-initiated playback)',
+                          plex_id, path)
         return plex_id, plex_type
 
     @staticmethod
@@ -312,6 +322,12 @@ class KodiMonitor(xbmc.Monitor):
                 LOG.info('Could not initialize the Plex playlist')
                 return
             item.file = path
+            if not plex_type:
+                plex_type = item.plex_type
+            if not kodi_id:
+                kodi_id = item.kodi_id
+            if not kodi_type:
+                kodi_type = item.kodi_type
             # Set the Plex container key (e.g. using the Plex playqueue)
             container_key = None
             if info['playlistid'] != -1:
@@ -456,12 +472,66 @@ def _record_playstate(status, ended):
                               totaltime,
                               playcount,
                               last_played)
+    # Hand off final validation of watch-state and runtime markers to PMS for custom streams
+    _handle_plugin_path_scrobble(status, db_item, time, totaltime, ended)
     if reload_skin:
         xbmc.executebuiltin('ReloadSkin()')
     else:
         xbmc.executebuiltin('Container.Refresh')
     task = backgroundthread.FunctionAsTask(_clean_file_table, None)
     backgroundthread.BGThreader.addTasksToFront([task])
+
+
+def _handle_plugin_path_scrobble(status, db_item, time, totaltime, ended):
+    """
+    Handle scrobbling/progress-reporting for plugin:// paths where Kodi bypasses 
+    VideoLibrary.OnUpdate triggers. Evaluates the explicit completion state 'ended'.
+    """
+    if status.get('external_player'):
+        return
+
+    file_path = status.get('file') or ''
+    if not file_path.startswith('plugin://'):
+        return
+
+    plex_id = db_item.get('plex_id') or status.get('plex_id')
+    if not plex_id:
+        LOG.debug('No plex_id available for plugin path scrobble')
+        return
+
+    try:
+        if ended:
+            LOG.debug('Plugin path ended: marking as watched via PF.scrobble')
+            PF.scrobble(plex_id, 'watched')
+        elif time < v.IGNORE_SECONDS_AT_START:
+            # Safe bypass: Short playbacks should completely retain historical states
+            LOG.debug('Plugin path short playback under %s seconds - ignoring session',
+                      v.IGNORE_SECONDS_AT_START)
+        elif time > v.IGNORE_SECONDS_AT_START:
+            LOG.debug('Plugin path partial: updating progress via _update_progress')
+            _update_progress(plex_id, time, totaltime)
+    except Exception as err:
+        LOG.error('Failed to handle plugin path scrobble: %s', err)
+
+
+def _update_progress(plex_id, time, totaltime):
+    """
+    Update playback progress directly via PMS API endpoints.
+    """
+    try:
+        progress_percent = (time / totaltime * 100) if totaltime else 0
+        DU().downloadUrl(
+            '{server}/:/progress',
+            parameters={
+                'key': plex_id,
+                'identifier': 'com.plexapp.plugins.library',
+                'time': int(time * 1000),
+                'duration': int(totaltime * 1000),
+                'state': 'stopped'
+            })
+        LOG.debug('Successfully updated progress for plex_id %s: %.1f%%', plex_id, progress_percent)
+    except Exception as err:
+        LOG.error('Failed to update progress for plex_id %s: %s', plex_id, err)
 
 
 def _playback_progress(status, ended, db_item):
