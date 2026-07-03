@@ -163,6 +163,15 @@ class KodiMonitor(xbmc.Monitor):
             if db_item:
                 plex_id = db_item['plex_id']
                 plex_type = db_item['plex_type']
+
+        if not plex_id and path:
+            try:
+                plex_id = int(utils.REGEX_PLEX_ID.findall(path)[0])
+            except (IndexError, TypeError, ValueError):
+                pass
+            else:
+                LOG.debug('Recovered plex_id %s from path %s (likely UpNext or other plugin-initiated playback)',
+                          plex_id, path)
         return plex_id, plex_type
 
     @staticmethod
@@ -244,8 +253,23 @@ class KodiMonitor(xbmc.Monitor):
                     return
                 playerid = js.get_playlist_id(playlist_type)
                 if not playerid:
-                    LOG.error('Coud not get playerid for data %s', data)
+                    LOG.error('Could not get playerid for data %s', data)
                     return
+
+        # FIX PART 1: Use a deep copy snapshot and cross-examine with upnext_signal_sent to accurately verify completion
+        has_race_condition = playerid in app.PLAYSTATE.active_players
+        if has_race_condition:
+            old_status = copy.deepcopy(app.PLAYSTATE.player_states[playerid])
+            was_completed = old_status.get('upnext_signal_sent', False)
+
+            LOG.debug("Race condition detected: Player %s is already active. "
+                      "Pre-emptively recording playstate. Completed via Up Next: %s", playerid, was_completed)
+
+            if app.PLAYSTATE.item:
+                app.PLAYSTATE.last_stopped_kodi_id = app.PLAYSTATE.item.kodi_id
+
+            _record_playstate(old_status, ended=was_completed)
+
         playqueue = app.PLAYQUEUES[playerid]
         info = js.get_player_props(playerid)
         if playqueue.kodi_playlist_playback:
@@ -312,6 +336,14 @@ class KodiMonitor(xbmc.Monitor):
                 LOG.info('Could not initialize the Plex playlist')
                 return
             item.file = path
+
+            if not plex_type:
+                plex_type = item.plex_type
+            if not kodi_id:
+                kodi_id = item.kodi_id
+            if not kodi_type:
+                kodi_type = item.kodi_type
+
             # Set the Plex container key (e.g. using the Plex playqueue)
             container_key = None
             if info['playlistid'] != -1:
@@ -339,6 +371,7 @@ class KodiMonitor(xbmc.Monitor):
             upnext_integration = True
         else:
             upnext_integration = False
+
         # Mechanik for Plex skip intro/credits/commercials feature
         if utils.settings('enableSkipIntro') == 'true' \
                 or utils.settings('enableSkipCredits') == 'true' \
@@ -371,6 +404,10 @@ class KodiMonitor(xbmc.Monitor):
         status['playmethod'] = item.playmethod
         status['playcount'] = item.playcount
         status['external_player'] = app.APP.player.isExternalPlayer() == 1
+
+        if has_race_condition:
+            status['ignore_next_stop'] = True
+
         LOG.debug('Set the player state: %s', status)
 
         if playerid == v.KODI_VIDEO_PLAYER_ID:
@@ -399,16 +436,26 @@ def _playback_cleanup(ended=False):
     completely finished playing an item (because we will get and use wrong
     timing data otherwise)
     """
-    LOG.debug('playback_cleanup called. Active players: %s',
-              app.PLAYSTATE.active_players)
+    LOG.debug('playback_cleanup called. Active players: %s', app.PLAYSTATE.active_players)
     if app.APP.skip_markers_dialog:
         app.APP.skip_markers_dialog.close()
         app.APP.skip_markers_dialog = None
     # We might have saved a transient token from a user flinging media via
     # Companion (if we could not use the playqueue to store the token)
     app.CONN.plex_transient_token = None
+
+    if app.PLAYSTATE.item:
+        app.PLAYSTATE.last_stopped_kodi_id = app.PLAYSTATE.item.kodi_id
+
+    players_to_remove = set()
     for playerid in app.PLAYSTATE.active_players:
         status = app.PLAYSTATE.player_states[playerid]
+
+        if status.get('ignore_next_stop'):
+            LOG.debug("Ignoring trailing Player.OnStop for player %s as a new item has already launched.", playerid)
+            status['ignore_next_stop'] = False
+            continue
+
         # Stop transcoding
         if status['playmethod'] == v.PLAYBACK_METHOD_TRANSCODE:
             LOG.debug('Tell the PMS to stop transcoding')
@@ -422,9 +469,12 @@ def _playback_cleanup(ended=False):
             _record_playstate(status, ended)
         # Reset the player's status
         app.PLAYSTATE.player_states[playerid] = copy.deepcopy(app.PLAYSTATE.template)
+        players_to_remove.add(playerid)
+
     # As all playback has halted, reset the players that have been active
-    app.PLAYSTATE.active_players = set()
-    app.PLAYSTATE.item = None
+    app.PLAYSTATE.active_players -= players_to_remove
+    if not app.PLAYSTATE.active_players:
+        app.PLAYSTATE.item = None
     utils.delete_temporary_subtitles()
     LOG.debug('Finished PKC playback cleanup')
 
@@ -442,13 +492,10 @@ def _record_playstate(status, ended):
         # Item not (yet) in Kodi library
         LOG.debug('No playstate update due to Plex id not found: %s', status)
         return
-    time, totaltime, playcount, last_played, reload_skin = _playback_progress(status, ended, db_item)
+
+    time, totaltime, playcount, last_played, reload_skin, ended = _playback_progress(status, ended, db_item)
     with kodi_db.KodiVideoDB() as kodidb:
-        kodidb.set_resume(db_item['kodi_fileid'],
-                          time,
-                          totaltime,
-                          playcount,
-                          last_played)
+        kodidb.set_resume(db_item['kodi_fileid'], time, totaltime, playcount, last_played)
         if 'kodi_fileid_2' in db_item and db_item['kodi_fileid_2']:
             # Dirty hack for our episodes
             kodidb.set_resume(db_item['kodi_fileid_2'],
@@ -456,6 +503,7 @@ def _record_playstate(status, ended):
                               totaltime,
                               playcount,
                               last_played)
+
     if reload_skin:
         xbmc.executebuiltin('ReloadSkin()')
     else:
@@ -499,10 +547,9 @@ def _playback_progress(status, ended, db_item):
         # If there is no first credits marker, use the last credits
         first = status['first_credits_marker'] or status['final_credits_marker']
         last = status['final_credits_marker']
+
         # Decide on whether video ended - based on the PMS setting
-        if v.LIBRARY_VIDEO_PLAYED_AT_BEHAVIOUR == 3 \
-                and first \
-                and first[0] / totaltime < v.MARK_PLAYED_AT:
+        if v.LIBRARY_VIDEO_PLAYED_AT_BEHAVIOUR == 3 and first and first[0] / totaltime < v.MARK_PLAYED_AT:
             # "earliest between threshold percent and first credits marker"
             ended = True if time >= first[0] else False
         elif v.LIBRARY_VIDEO_PLAYED_AT_BEHAVIOUR == 1 and last:
@@ -514,8 +561,10 @@ def _playback_progress(status, ended, db_item):
         else:
             # use threshold, corresponds to
             # v.LIBRARY_VIDEO_PLAYED_AT_BEHAVIOUR = 0
-            ended = True if progress >= v.MARK_PLAYED_AT else False
+            if not ended:  # Only evaluate progress fallback if ended was not explicitly forced true
+                ended = True if progress >= v.MARK_PLAYED_AT else False
         LOG.debug('Deduced that video has ended: %s', ended)
+
         # Did we reach a different decision than Kodi and must thus reload
         # the skin to reflect that?
         if not ended and progress > v.KODI_PLAYCOUNTMINIMUMPERCENT:
@@ -523,6 +572,7 @@ def _playback_progress(status, ended, db_item):
         elif time > v.IGNORE_SECONDS_AT_START \
                 and time < v.KODI_IGNORESECONDSATSTART:
             reload_skin = True
+
     if ended:
         playcount += 1
         time = 0.0
@@ -539,7 +589,7 @@ def _playback_progress(status, ended, db_item):
               progress, time, totaltime, playcount)
     LOG.debug('Force-reload skin to force Kodi to show in-progress video: %s',
               reload_skin)
-    return time, totaltime, playcount, last_played, reload_skin
+    return time, totaltime, playcount, last_played, reload_skin, ended
 
 
 def _external_player_correct_plex_watch_count(db_item):
@@ -653,11 +703,21 @@ def _videolibrary_onupdate(data):
                 # either watched or unwatched on the Plex side
                 return
             playcount = kodidb.get_playcount(file_id) or 0
-    if app.PLAYSTATE.item and kodi_id == app.PLAYSTATE.item.kodi_id and \
-            kodi_type == app.PLAYSTATE.item.kodi_type:
-        # Kodi updates an item immediately after playback. Hence we do NOT
-        # increase or decrease the viewcount
+
+    is_current_item = (app.PLAYSTATE.item
+                       and kodi_id == app.PLAYSTATE.item.kodi_id
+                       and kodi_type == app.PLAYSTATE.item.kodi_type)
+    is_last_item = getattr(app.PLAYSTATE, 'last_stopped_kodi_id', None) == kodi_id
+    if is_last_item:
+        # Only suppress once - otherwise a later, unrelated watched/unwatched
+        # toggle on this same item would be silently dropped forever.
+        app.PLAYSTATE.last_stopped_kodi_id = None
+    if is_current_item or is_last_item:
+        LOG.debug('Ignoring Kodi library update for current or recently '
+                  'transitioned item %s (%s) to avoid an Up Next race condition',
+                  kodi_id, kodi_type)
         return
+
     # Send notification to the server.
     with PlexDB(lock=False) as plexdb:
         db_item = plexdb.item_by_kodi_id(kodi_id, kodi_type)
@@ -694,8 +754,7 @@ class InitVideoStreams(backgroundthread.Task):
                 if app.APP.monitor.waitForAbort(1):
                     return
                 if i > ADDITIONAL_WAIT_BEFORE_INIT_STREAMS:
-                    LOG.error('Exception encountered while init streams:')
-                    LOG.error(err)
+                    LOG.error('Exception encountered while init streams: %s', err)
                     return
             else:
                 break
@@ -728,5 +787,4 @@ class SendUpNextSignal(backgroundthread.Task):
             if not signal_sent:
                 LOG.debug('Up Next: No next episode - PKC skip credits will handle last episode')
         except Exception as err:
-            LOG.error('Exception encountered while sending Up Next signal:')
-            LOG.error(err)
+            LOG.error('Exception encountered while sending Up Next signal: %s', err)
