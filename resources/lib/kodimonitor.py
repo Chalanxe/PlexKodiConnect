@@ -494,7 +494,10 @@ def _handle_plugin_path_scrobble(status, db_item, time, totaltime, ended):
     if not file_path.startswith('plugin://'):
         return
 
-    plex_id = db_item.get('plex_id') or status.get('plex_id')
+    try:
+        plex_id = db_item['plex_id']
+    except (KeyError, IndexError, TypeError):
+        plex_id = status.get('plex_id')
     if not plex_id:
         LOG.debug('No plex_id available for plugin path scrobble')
         return
